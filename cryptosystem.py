@@ -1,4 +1,4 @@
-"""Image encryption and decryption pipeline (v3.1: Arnold Cat Map + 3-pass bit-rotated PWLCM)."""
+"""Image encryption and decryption pipeline (Arnold Cat Map + circular-wrapped 3-pass PWLCM)."""
 
 from __future__ import annotations
 
@@ -329,32 +329,45 @@ def _generate_pass_streams(
     return s1, s2, s3
 
 
-def _diffuse_v31(
+def _diffuse_passes(
     flat_bytes: bytes | bytearray,
     streams: tuple[tuple[bytes, bytes], tuple[bytes, bytes], tuple[bytes, bytes]],
     schedule: KeySchedule,
     cfg: CryptoConfig,
 ) -> bytes:
-    """v3.1 three-pass nonlinear bit-rotated diffusion: Fwd -> Bwd -> Bwd."""
+    """Three-pass circular-wrapped nonlinear bit-rotated diffusion: Fwd -> wrap -> Fwd -> Bwd.
+
+    Pass 1 (Fwd) guarantees that T1[L-1] changes for any single-byte perturbation at any
+    index k in [0, L-1]. Folding rotl(T1[L-1]) into T1[0] guarantees propagation from
+    index 0 across [0, k-1] during Pass 2 (Fwd), eliminating tail-boundary collapse.
+    Pass 3 (Bwd) completes uniform bidirectional mixing with 4-byte localized inverse error.
+    """
     (z1a, z1b), (z2a, z2b), (z3a, z3b) = streams
     r1, r2, r3 = cfg.diffusion_rotations
     t1 = _fwd_diffuse_pass(flat_bytes, z1a, z1b, schedule.c0_p1, r1)
-    t2 = _bwd_diffuse_pass(t1, z2a, z2b, schedule.c0_p2, r2)
+    if len(t1) > 1:
+        wrap_rot = _ROTL_TABLES[cfg.diffusion_wrap_rotation]
+        t1[0] = (t1[0] + wrap_rot[t1[-1]]) & 0xFF
+    t2 = _fwd_diffuse_pass(t1, z2a, z2b, schedule.c0_p2, r2)
     c = _bwd_diffuse_pass(t2, z3a, z3b, schedule.c0_p3, r3)
     return bytes(c)
 
 
-def _inv_diffuse_v31(
+def _inv_diffuse_passes(
     cipher: np.ndarray,
     streams: tuple[tuple[bytes, bytes], tuple[bytes, bytes], tuple[bytes, bytes]],
     schedule: KeySchedule,
     cfg: CryptoConfig,
 ) -> np.ndarray:
-    """Vectorized exact inverse of :func:`_diffuse_v31`."""
+    """Vectorized exact inverse of :func:`_diffuse_passes`."""
     (z1a, z1b), (z2a, z2b), (z3a, z3b) = streams
     r1, r2, r3 = cfg.diffusion_rotations
     t2 = _inv_bwd_diffuse_pass(cipher, z3a, z3b, schedule.c0_p3, r3)
-    t1 = _inv_bwd_diffuse_pass(t2, z2a, z2b, schedule.c0_p2, r2)
+    t1 = _inv_fwd_diffuse_pass(t2, z2a, z2b, schedule.c0_p2, r2)
+    if t1.size > 1:
+        wrap_rot = _ROTL_TABLES[cfg.diffusion_wrap_rotation]
+        t1 = t1.copy()
+        t1[0] = np.uint8((int(t1[0]) - wrap_rot[int(t1[-1])]) & 0xFF)
     return _inv_fwd_diffuse_pass(t1, z1a, z1b, schedule.c0_p1, r1)
 
 
@@ -387,7 +400,7 @@ def encrypt_image(
 
     flat_bytes = np.ascontiguousarray(permuted).tobytes()
     streams = _generate_pass_streams(schedule, len(flat_bytes), cfg)
-    payload = _diffuse_v31(flat_bytes, streams, schedule, cfg)
+    payload = _diffuse_passes(flat_bytes, streams, schedule, cfg)
 
     header = _packet_header(cfg.packet_version, nonce, height, width, channels, side)
     tag = hmac.new(schedule.tag_key, header + payload, hashlib.sha256).digest()[:cfg.tag_bytes]
@@ -411,7 +424,7 @@ def decrypt_packet_unauthenticated(
         raise ValueError("ciphertext length does not match packet dimensions")
     cipher = np.frombuffer(packet.cipher_data, dtype=np.uint8)
     streams = _generate_pass_streams(schedule, length, cfg)
-    permuted_flat = _inv_diffuse_v31(cipher, streams, schedule, cfg)
+    permuted_flat = _inv_diffuse_passes(cipher, streams, schedule, cfg)
     permuted = permuted_flat.reshape(packet.side, packet.side, packet.channels)
 
     padded = np.empty_like(permuted)

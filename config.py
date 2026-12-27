@@ -9,8 +9,8 @@ class CryptoConfig:
 
     nonce_bytes: int = 16
     kdf_mode: str = "hkdf"
-    hkdf_info: bytes = b"cat-pwlcm-v3.1"
-    packet_version: int = 0x04
+    hkdf_info: bytes = b"cat-pwlcm-v3.2"
+    packet_version: int = 0x05
     p_min: float = 0.05
     p_max: float = 0.45
     # The offline scan detected short finite-precision cycles at 0.125 and 0.375.
@@ -22,9 +22,10 @@ class CryptoConfig:
     cat_iter_min: int = 5
     cat_iter_max: int = 20
     max_fixed_point_ratio: float = 0.02
-    # v3.1: 3-pass nonlinear bit-rotated diffusion (Fwd -> Bwd -> Bwd) with distinct PWLCM streams.
+    # v3.2: 3-pass circular-wrapped nonlinear diffusion (Fwd -> wrap -> Fwd -> Bwd) with distinct PWLCM streams.
     diffusion_passes: int = 3
-    diffusion_rotations: tuple[int, int, int] = (3, 5, 1)
+    diffusion_rotations: tuple[int, int, int] = (3, 2, 1)
+    diffusion_wrap_rotation: int = 5
     # True derives ch_step in [ch_step_min, ch_step_max] from KDF; False/0 disables;
     # a positive int uses that fixed channel step for backward compatibility.
     rgb_channel_offset: bool | int = True
@@ -47,9 +48,14 @@ class CryptoConfig:
         if self.discard_steps < 0 or self.quant_scale < 1:
             raise ValueError("discard_steps and quant_scale are out of range")
         if self.diffusion_passes != 3:
-            raise ValueError("v3.1 diffusion requires diffusion_passes == 3 (Fwd -> Bwd -> Bwd)")
+            raise ValueError("diffusion requires diffusion_passes == 3 (Fwd -> wrap -> Fwd -> Bwd)")
         if len(self.diffusion_rotations) != 3 or any(not (1 <= r <= 7) for r in self.diffusion_rotations):
             raise ValueError("diffusion_rotations must be three bit shifts in [1, 7]")
+        if not (1 <= self.diffusion_wrap_rotation <= 7):
+            raise ValueError("diffusion_wrap_rotation must be a bit shift in [1, 7]")
+        r1, r2, r3 = self.diffusion_rotations
+        if (r1 + r3) % 8 == 0 or (r2 + r3) % 8 == 0:
+            raise ValueError("opposite-direction diffusion rotations must not cancel mod 8")
         if self.diffusion_seed_bytes < 3:
             raise ValueError("diffusion_seed_bytes must be at least three (one IV byte per pass)")
         if self.cat_iter_min < 0 or self.cat_iter_max < self.cat_iter_min:

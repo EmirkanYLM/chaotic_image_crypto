@@ -30,6 +30,7 @@ from .config import (
 )
 from .cryptosystem import (
     CipherPacket,
+    _ROTL_TABLES,
     _bwd_diffuse_pass,
     _fwd_diffuse_pass,
     _generate_pass_streams,
@@ -459,7 +460,11 @@ def npcr_uaci_analysis(
     r1, r2, r3 = cfg.diffusion_rotations
 
     t1_base = _fwd_diffuse_pass(perm_base, z1a, z1b, schedule.c0_p1, r1)
-    t2_base = _bwd_diffuse_pass(t1_base, z2a, z2b, schedule.c0_p2, r2)
+    wrap_rot = _ROTL_TABLES[cfg.diffusion_wrap_rotation]
+    t1_base_wrapped = bytearray(t1_base)
+    if len(t1_base_wrapped) > 1:
+        t1_base_wrapped[0] = (t1_base_wrapped[0] + wrap_rot[t1_base_wrapped[-1]]) & 0xFF
+    t2_base = _fwd_diffuse_pass(t1_base_wrapped, z2a, z2b, schedule.c0_p2, r2)
     c0_bytes = _bwd_diffuse_pass(t2_base, z3a, z3b, schedule.c0_p3, r3)
     c0 = np.frombuffer(c0_bytes, dtype=np.uint8)
 
@@ -491,7 +496,9 @@ def npcr_uaci_analysis(
         tm1 = _fwd_diffuse_pass(
             p_mod, z1a, z1b, schedule.c0_p1, r1, start=flat_idx, base_out=t1_base,
         )
-        tm2 = _bwd_diffuse_pass(tm1, z2a, z2b, schedule.c0_p2, r2)
+        if len(tm1) > 1:
+            tm1[0] = (tm1[0] + wrap_rot[tm1[-1]]) & 0xFF
+        tm2 = _fwd_diffuse_pass(tm1, z2a, z2b, schedule.c0_p2, r2)
         c1_bytes = _bwd_diffuse_pass(tm2, z3a, z3b, schedule.c0_p3, r3)
         c1 = np.frombuffer(c1_bytes, dtype=np.uint8)
 

@@ -131,8 +131,8 @@ class TestCryptosystemCore(unittest.TestCase):
         with self.assertRaises(ValueError):
             decrypt_image(pkt, b"")
 
-    def test_v31_packet_version_and_fast_npcr_equivalence(self) -> None:
-        self.assertEqual(DEFAULT_CONFIG.packet_version, 0x04)
+    def test_packet_version_and_fast_npcr_equivalence(self) -> None:
+        self.assertEqual(DEFAULT_CONFIG.packet_version, 0x05)
         img = self.rng.integers(0, 256, size=(19, 23, 3), dtype=np.uint8)
         val = replace(DEFAULT_VALIDATION_CONFIG, npcr_trials=5, random_seed=11)
         fast = npcr_uaci_analysis(img, self.key, self.nonce, DEFAULT_CONFIG, val)
