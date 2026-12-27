@@ -19,11 +19,13 @@ from .security_metrics import (
     entropy_analysis,
     evaluate_image_security,
     key_sensitivity_and_security,
+    local_shannon_entropy,
     neighbor_pixel_correlation,
     npcr_uaci_analysis,
     robustness_analysis,
     shannon_entropy,
     timing_benchmark,
+    uniform_image_stress_test,
     wu_critical_thresholds,
 )
 
@@ -41,11 +43,13 @@ __all__ = [
     "compute_ssim",
     "shannon_entropy",
     "entropy_analysis",
+    "local_shannon_entropy",
     "neighbor_pixel_correlation",
     "wu_critical_thresholds",
     "npcr_uaci_analysis",
     "key_sensitivity_and_security",
     "robustness_analysis",
     "timing_benchmark",
+    "uniform_image_stress_test",
     "evaluate_image_security",
 ]

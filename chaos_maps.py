@@ -132,8 +132,17 @@ def inv_arnold_cat_map(image: np.ndarray, a: int, b: int, iterations: int) -> np
     return image[mapped_rows, mapped_cols, :].copy()
 
 
+def _validate_pwlcm_args(x0: float, p: float, length: int, cfg: CryptoConfig) -> None:
+    if not (0.0 < p < 0.5) or any(abs(p - exc) < 1e-15 for exc in cfg.p_excluded):
+        raise ValueError("p must be in (0, 0.5) and outside excluded values")
+    if not (0.0 < x0 < 1.0) or x0 == 0.5:
+        raise ValueError("x0 must be in (0, 1), excluding 0.5")
+    if length < 0:
+        raise ValueError("length must be nonnegative")
+
+
 @_njit_deterministic
-def _pwlcm_kernel(
+def _pwlcm_pair_numba(
     x0: float,
     p: float,
     discard_steps: int,
@@ -141,16 +150,17 @@ def _pwlcm_kernel(
     quant_scale: float,
     x0_min: float,
     x0_max: float,
-) -> np.ndarray:
-    """Bit-deterministic PWLCM orbit generator with degeneracy perturbation."""
-    total = discard_steps + length
-    values = np.empty(length, dtype=np.uint8)
+) -> tuple[np.ndarray, np.ndarray]:
+    """Numba-compiled bit-deterministic PWLCM generator yielding two independent byte arrays."""
+    out_a = np.empty(length, dtype=np.uint8)
+    out_b = np.empty(length, dtype=np.uint8)
     x = x0
     previous = -1.0
-    out = 0
     span = x0_max - x0_min
     inv_p = 1.0 / p
     inv_half_minus_p = 1.0 / (0.5 - p)
+    total = discard_steps + length
+    out = 0
     for step in range(total):
         if x < p:
             x = x * inv_p
@@ -162,39 +172,115 @@ def _pwlcm_kernel(
                 x = y * inv_p
             else:
                 x = (y - p) * inv_half_minus_p
-
         if not (0.0 < x < 1.0) or x == 0.5 or x == previous:
-            # Deterministic golden-ratio perturbation on degenerate orbit states.
             frac = ((step + 1) * 0.6180339887498949) % 1.0
             x = x0_min + frac * span
             if abs(x - 0.5) < 1e-12:
                 x = x0_min + 0.25 * span
         previous = x
         if step >= discard_steps:
-            values[out] = np.uint8(int(math.floor(x * quant_scale)) & 0xFF)
+            q = np.int64(math.floor(x * quant_scale))
+            out_a[out] = np.uint8(q & 0xFF)
+            out_b[out] = np.uint8((q >> 8) & 0xFF)
             out += 1
-    return values
+    return out_a, out_b
+
+
+def _pwlcm_pair_python(
+    x0: float,
+    p: float,
+    discard_steps: int,
+    length: int,
+    quant_scale: float,
+    x0_min: float,
+    x0_max: float,
+) -> tuple[bytes, bytes]:
+    """Fast pure-Python bytearray PWLCM generator matching _pwlcm_pair_numba bit-for-bit."""
+    out_a = bytearray(length)
+    out_b = bytearray(length)
+    x = float(x0)
+    previous = -1.0
+    span = x0_max - x0_min
+    inv_p = 1.0 / p
+    inv_half_minus_p = 1.0 / (0.5 - p)
+
+    for step in range(discard_steps):
+        if x < p:
+            x = x * inv_p
+        elif x <= 0.5:
+            x = (x - p) * inv_half_minus_p
+        else:
+            y = 1.0 - x
+            x = y * inv_p if y < p else (y - p) * inv_half_minus_p
+        if not (0.0 < x < 1.0) or x == 0.5 or x == previous:
+            frac = ((step + 1) * 0.6180339887498949) % 1.0
+            x = x0_min + frac * span
+            if abs(x - 0.5) < 1e-12:
+                x = x0_min + 0.25 * span
+        previous = x
+
+    for out in range(length):
+        if x < p:
+            x = x * inv_p
+        elif x <= 0.5:
+            x = (x - p) * inv_half_minus_p
+        else:
+            y = 1.0 - x
+            x = y * inv_p if y < p else (y - p) * inv_half_minus_p
+        if not (0.0 < x < 1.0) or x == 0.5 or x == previous:
+            frac = ((discard_steps + out + 1) * 0.6180339887498949) % 1.0
+            x = x0_min + frac * span
+            if abs(x - 0.5) < 1e-12:
+                x = x0_min + 0.25 * span
+        previous = x
+        q = int(x * quant_scale)
+        out_a[out] = q & 0xFF
+        out_b[out] = (q >> 8) & 0xFF
+    return bytes(out_a), bytes(out_b)
+
+
+def pwlcm_byte_pair(
+    x0: float,
+    p: float,
+    length: int,
+    cfg: CryptoConfig = DEFAULT_CONFIG,
+) -> tuple[bytes, bytes]:
+    """Return two independent quantized PWLCM byte streams (low byte and next byte)."""
+    _validate_pwlcm_args(x0, p, length, cfg)
+    if length == 0:
+        return b"", b""
+    if cfg.quant_scale < 65536:
+        # Fallback for tiny custom quant_scale: draw two consecutive steps per index.
+        raw = pwlcm_sequence(x0, p, length * 2, cfg)
+        return raw[0::2].tobytes(), raw[1::2].tobytes()
+    if _numba_njit is not None:
+        a_arr, b_arr = _pwlcm_pair_numba(
+            float(x0), float(p), int(cfg.discard_steps), int(length),
+            float(cfg.quant_scale), float(cfg.x0_min), float(cfg.x0_max),
+        )
+        return a_arr.tobytes(), b_arr.tobytes()
+    return _pwlcm_pair_python(
+        float(x0), float(p), int(cfg.discard_steps), int(length),
+        float(cfg.quant_scale), float(cfg.x0_min), float(cfg.x0_max),
+    )
 
 
 def pwlcm_sequence(x0: float, p: float, length: int, cfg: CryptoConfig = DEFAULT_CONFIG) -> np.ndarray:
-    """Return a quantized PWLCM byte stream of length ``length``."""
-    if not (0.0 < p < 0.5) or any(abs(p - exc) < 1e-15 for exc in cfg.p_excluded):
-        raise ValueError("p must be in (0, 0.5) and outside excluded values")
-    if not (0.0 < x0 < 1.0) or x0 == 0.5:
-        raise ValueError("x0 must be in (0, 1), excluding 0.5")
-    if length < 0:
-        raise ValueError("length must be nonnegative")
+    """Return a quantized PWLCM uint8 array of length ``length``."""
+    _validate_pwlcm_args(x0, p, length, cfg)
     if length == 0:
         return np.empty(0, dtype=np.uint8)
-    return _pwlcm_kernel(
-        float(x0),
-        float(p),
-        int(cfg.discard_steps),
-        int(length),
-        float(cfg.quant_scale),
-        float(cfg.x0_min),
-        float(cfg.x0_max),
+    if _numba_njit is not None:
+        a_arr, _ = _pwlcm_pair_numba(
+            float(x0), float(p), int(cfg.discard_steps), int(length),
+            float(cfg.quant_scale), float(cfg.x0_min), float(cfg.x0_max),
+        )
+        return a_arr
+    a_bytes, _ = _pwlcm_pair_python(
+        float(x0), float(p), int(cfg.discard_steps), int(length),
+        float(cfg.quant_scale), float(cfg.x0_min), float(cfg.x0_max),
     )
+    return np.frombuffer(a_bytes, dtype=np.uint8).copy()
 
 
 def verify_determinism_reference(cfg: CryptoConfig = DEFAULT_CONFIG) -> dict[str, object]:

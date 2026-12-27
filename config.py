@@ -9,8 +9,8 @@ class CryptoConfig:
 
     nonce_bytes: int = 16
     kdf_mode: str = "hkdf"
-    hkdf_info: bytes = b"cat-pwlcm-v3"
-    packet_version: int = 0x03
+    hkdf_info: bytes = b"cat-pwlcm-v3.1"
+    packet_version: int = 0x04
     p_min: float = 0.05
     p_max: float = 0.45
     # The offline scan detected short finite-precision cycles at 0.125 and 0.375.
@@ -22,13 +22,15 @@ class CryptoConfig:
     cat_iter_min: int = 5
     cat_iter_max: int = 20
     max_fixed_point_ratio: float = 0.02
-    diffusion_passes: int = 2
+    # v3.1: 3-pass nonlinear bit-rotated diffusion (Fwd -> Bwd -> Bwd) with distinct PWLCM streams.
+    diffusion_passes: int = 3
+    diffusion_rotations: tuple[int, int, int] = (3, 5, 1)
     # True derives ch_step in [ch_step_min, ch_step_max] from KDF; False/0 disables;
     # a positive int uses that fixed channel step for backward compatibility.
     rgb_channel_offset: bool | int = True
     ch_step_min: int = 1
     ch_step_max: int = 5
-    diffusion_seed_bytes: int = 2
+    diffusion_seed_bytes: int = 3
     tag_bytes: int = 32
 
     def __post_init__(self) -> None:
@@ -44,10 +46,12 @@ class CryptoConfig:
             raise ValueError("require 0 < x0_min < x0_max < 1")
         if self.discard_steps < 0 or self.quant_scale < 1:
             raise ValueError("discard_steps and quant_scale are out of range")
-        if self.diffusion_passes != 2:
-            raise ValueError("bidirectional diffusion requires diffusion_passes == 2")
-        if self.diffusion_seed_bytes < 2:
-            raise ValueError("diffusion_seed_bytes must be at least two (C0_fwd, C0_bwd)")
+        if self.diffusion_passes != 3:
+            raise ValueError("v3.1 diffusion requires diffusion_passes == 3 (Fwd -> Bwd -> Bwd)")
+        if len(self.diffusion_rotations) != 3 or any(not (1 <= r <= 7) for r in self.diffusion_rotations):
+            raise ValueError("diffusion_rotations must be three bit shifts in [1, 7]")
+        if self.diffusion_seed_bytes < 3:
+            raise ValueError("diffusion_seed_bytes must be at least three (one IV byte per pass)")
         if self.cat_iter_min < 0 or self.cat_iter_max < self.cat_iter_min:
             raise ValueError("invalid Cat Map iteration range")
         if not (0.0 < self.max_fixed_point_ratio <= 1.0):
@@ -90,6 +94,12 @@ class ValidationConfig:
     corr_sigma_limit: float = 3.0
     entropy_target: float = 7.9990
     entropy_min: float = 7.9970
+    # Wu et al. (2013) Local Shannon Entropy: k=30 non-overlapping blocks of T_B=1936 pixels (alpha=0.05)
+    local_entropy_blocks: int = 30
+    local_entropy_block_pixels: int = 1936
+    local_entropy_alpha: float = 0.05
+    local_entropy_lower: float = 7.9019013
+    local_entropy_upper: float = 7.9030373
     key_sensitivity_delta: float = 1e-14
     key_sensitivity_min_diff_pct: float = 99.5
     min_key_space_bits: int = 128
@@ -129,6 +139,10 @@ class ValidationConfig:
             raise ValueError("corr_sigma_limit must be positive")
         if not (0.0 < self.entropy_min <= self.entropy_target <= 8.0):
             raise ValueError("invalid entropy thresholds")
+        if self.local_entropy_blocks < 1 or self.local_entropy_block_pixels < 256:
+            raise ValueError("invalid local Shannon entropy block parameters")
+        if not (0.0 < self.local_entropy_lower < self.local_entropy_upper <= 8.0):
+            raise ValueError("invalid local Shannon entropy bounds")
         if self.key_sensitivity_delta <= 0 or not (0.0 < self.key_sensitivity_min_diff_pct <= 100.0):
             raise ValueError("invalid key sensitivity settings")
         if self.min_key_space_bits < 1:

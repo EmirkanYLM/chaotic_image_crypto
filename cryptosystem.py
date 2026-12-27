@@ -1,4 +1,4 @@
-"""Image encryption and decryption pipeline (v3.0: Arnold Cat Map + bidirectional PWLCM)."""
+"""Image encryption and decryption pipeline (v3.1: Arnold Cat Map + 3-pass bit-rotated PWLCM)."""
 
 from __future__ import annotations
 
@@ -16,9 +16,14 @@ from .chaos_maps import (
     cat_map_is_identity,
     cat_map_matrix_power,
     inv_arnold_cat_map,
-    pwlcm_sequence,
+    pwlcm_byte_pair,
 )
 from .config import CryptoConfig, DEFAULT_CONFIG
+
+_ROTL_TABLES: dict[int, bytes] = {
+    shift: bytes(((x << shift) | (x >> (8 - shift))) & 0xFF for x in range(256))
+    for shift in range(1, 8)
+}
 
 
 @dataclass(frozen=True)
@@ -56,16 +61,21 @@ class CipherPacket:
 
 @dataclass(frozen=True)
 class KeySchedule:
-    """Nonce-bound key schedule for a single encryption/decryption operation."""
+    """Nonce-bound key schedule for v3.1 (three independent PWLCM streams + validated Cat Map)."""
 
     x0: float
     p: float
+    x0_2: float
+    p_2: float
+    x0_3: float
+    p_3: float
     a: int
     b: int
     k_iter: int
     ch_step: int
-    c0_fwd: int
-    c0_bwd: int
+    c0_p1: int
+    c0_p2: int
+    c0_p3: int
     param_key: bytes
     tag_key: bytes
 
@@ -113,11 +123,12 @@ def _resolve_ch_step(raw_val: int, cfg: CryptoConfig) -> int:
     return int(cfg.rgb_channel_offset)
 
 
-def _cat_params_valid(a: int, b: int, k_iter: int, ch_step: int,
-                      side: int, channels: int, cfg: CryptoConfig) -> bool:
+def _cat_params_valid(
+    a: int, b: int, k_iter: int, ch_step: int,
+    side: int, channels: int, cfg: CryptoConfig,
+) -> bool:
     if side < 2:
         return True
-    # (0, 0) is always fixed by any linear map mod S, so minimum ratio is 1/S^2.
     min_possible_ratio = 1.0 / float(side * side)
     ratio_limit = max(cfg.max_fixed_point_ratio, min_possible_ratio)
     for c_idx in range(channels):
@@ -131,6 +142,19 @@ def _cat_params_valid(a: int, b: int, k_iter: int, ch_step: int,
     return True
 
 
+def _map_pwlcm_pair(raw16: bytes, cfg: CryptoConfig) -> tuple[float, float]:
+    unit_p = int.from_bytes(raw16[:8], "big") / float(1 << 64)
+    p = cfg.p_min + unit_p * (cfg.p_max - cfg.p_min)
+    while any(abs(p - excluded) < 1e-12 for excluded in cfg.p_excluded):
+        p = cfg.p_min + ((p - cfg.p_min + 1e-6) % (cfg.p_max - cfg.p_min))
+
+    unit_x0 = int.from_bytes(raw16[8:16], "big") / float(1 << 64)
+    x0 = cfg.x0_min + unit_x0 * (cfg.x0_max - cfg.x0_min)
+    if abs(x0 - 0.5) < 1e-12:
+        x0 = min(cfg.x0_max - 1e-9, x0 + 1e-9)
+    return x0, p
+
+
 def derive_keys(
     user_key: bytes,
     nonce: bytes,
@@ -138,7 +162,7 @@ def derive_keys(
     channels: int = 1,
     cfg: CryptoConfig = DEFAULT_CONFIG,
 ) -> KeySchedule:
-    """Derive PWLCM, validated Cat Map, diffusion IV, and HMAC keys from (user_key, nonce)."""
+    """Derive 3 independent PWLCM pairs, validated Cat Map, IVs, and HMAC keys."""
     if not isinstance(user_key, bytes) or not user_key:
         raise ValueError("user_key must be nonempty bytes")
     if not isinstance(nonce, bytes) or len(nonce) != cfg.nonce_bytes:
@@ -151,16 +175,9 @@ def derive_keys(
     def expand(label: bytes, length: int) -> bytes:
         return hmac.new(param_key, label, hashlib.sha256).digest()[:length]
 
-    raw = expand(b"pwlcm", 16)
-    unit_p = int.from_bytes(raw[:8], "big") / float(1 << 64)
-    p = cfg.p_min + unit_p * (cfg.p_max - cfg.p_min)
-    while any(abs(p - excluded) < 1e-12 for excluded in cfg.p_excluded):
-        p = cfg.p_min + ((p - cfg.p_min + 1e-6) % (cfg.p_max - cfg.p_min))
-
-    unit_x0 = int.from_bytes(raw[8:], "big") / float(1 << 64)
-    x0 = cfg.x0_min + unit_x0 * (cfg.x0_max - cfg.x0_min)
-    if abs(x0 - 0.5) < 1e-12:
-        x0 = min(cfg.x0_max - 1e-9, x0 + 1e-9)
+    x0_1, p_1 = _map_pwlcm_pair(expand(b"pwlcm-pass-1", 16), cfg)
+    x0_2, p_2 = _map_pwlcm_pair(expand(b"pwlcm-pass-2", 16), cfg)
+    x0_3, p_3 = _map_pwlcm_pair(expand(b"pwlcm-pass-3", 16), cfg)
 
     k_span = cfg.cat_iter_max - cfg.cat_iter_min + 1
     a = b = 1
@@ -178,14 +195,19 @@ def derive_keys(
 
     seeds = expand(b"diffusion-seeds", cfg.diffusion_seed_bytes)
     return KeySchedule(
-        x0=x0,
-        p=p,
+        x0=x0_1,
+        p=p_1,
+        x0_2=x0_2,
+        p_2=p_2,
+        x0_3=x0_3,
+        p_3=p_3,
         a=a,
         b=b,
         k_iter=k_iter,
         ch_step=ch_step,
-        c0_fwd=int(seeds[0]),
-        c0_bwd=int(seeds[-1]),
+        c0_p1=int(seeds[0]),
+        c0_p2=int(seeds[1]),
+        c0_p3=int(seeds[2]),
         param_key=param_key,
         tag_key=tag_key,
     )
@@ -214,55 +236,126 @@ def _normalize_image(image: np.ndarray) -> tuple[np.ndarray, int, int, int]:
     return padded, height, width, channels
 
 
-def _diffuse_forward_backward(
-    flat: np.ndarray,
-    stream: np.ndarray,
-    c0_fwd: int,
-    c0_bwd: int,
+def _fwd_diffuse_pass(
+    src: bytes | bytearray,
+    za: bytes,
+    zb: bytes,
+    c0: int,
+    shift: int,
+    *,
+    start: int = 0,
+    base_out: bytearray | bytes | None = None,
+) -> bytearray:
+    """Pass i -> i+1: out[i] = ((src[i] + rotl(out[i-1], shift) + za[i]) mod 256) ^ zb[i]."""
+    n = len(src)
+    if base_out is not None and start > 0:
+        out = bytearray(base_out)
+        prev = out[start - 1]
+    else:
+        out = bytearray(n)
+        prev = c0
+        start = 0
+    rot = _ROTL_TABLES[shift]
+    for i in range(start, n):
+        prev = ((src[i] + rot[prev] + za[i]) & 0xFF) ^ zb[i]
+        out[i] = prev
+    return out
+
+
+def _bwd_diffuse_pass(
+    src: bytes | bytearray,
+    za: bytes,
+    zb: bytes,
+    c0: int,
+    shift: int,
+) -> bytearray:
+    """Pass i -> i-1: out[i] = ((src[i] + rotl(out[i+1], shift) + za[i]) mod 256) ^ zb[i]."""
+    n = len(src)
+    out = bytearray(n)
+    nxt = c0
+    rot = _ROTL_TABLES[shift]
+    for i in range(n - 1, -1, -1):
+        nxt = ((src[i] + rot[nxt] + za[i]) & 0xFF) ^ zb[i]
+        out[i] = nxt
+    return out
+
+
+def _inv_fwd_diffuse_pass(
+    dst: np.ndarray,
+    za_bytes: bytes,
+    zb_bytes: bytes,
+    c0: int,
+    shift: int,
 ) -> np.ndarray:
-    """Apply v3.0 two-pass bidirectional diffusion (mod-256 addition + XOR chaining).
-
-    Pass 1 (forward, i = 0..L-1):
-        T_i = ((P_i + Z_i) mod 256) ^ T_{i-1} ^ Z_i,  T_{-1} = c0_fwd
-    Pass 2 (backward, i = L-1..0):
-        C_i = ((T_i + Z_{L-1-i}) mod 256) ^ C_{i+1} ^ Z_i,  C_L = c0_bwd
-
-    Because XOR is associative, T_i and C_i are exact prefix/suffix XOR accumulations
-    over A_i = ((P_i + Z_i) mod 256) ^ Z_i and B_i = ((T_i + Z_{L-1-i}) mod 256) ^ Z_i.
-    """
-    a_term = (((flat.astype(np.uint16) + stream.astype(np.uint16)) & 0xFF).astype(np.uint8)) ^ stream
-    forward = np.bitwise_xor.accumulate(a_term) ^ np.uint8(c0_fwd)
-
-    z_rev = stream[::-1]
-    b_term = (((forward.astype(np.uint16) + z_rev.astype(np.uint16)) & 0xFF).astype(np.uint8)) ^ stream
-    cipher = np.bitwise_xor.accumulate(b_term[::-1])[::-1] ^ np.uint8(c0_bwd)
-    return np.ascontiguousarray(cipher, dtype=np.uint8)
+    """Vectorized exact inverse of :func:`_fwd_diffuse_pass`."""
+    za = np.frombuffer(za_bytes, dtype=np.uint8)
+    zb = np.frombuffer(zb_bytes, dtype=np.uint8)
+    prev = np.empty_like(dst)
+    prev[0] = np.uint8(c0)
+    if dst.size > 1:
+        prev[1:] = dst[:-1]
+    p16 = prev.astype(np.uint16)
+    rot_p = (((p16 << shift) | (p16 >> (8 - shift))) & 0xFF).astype(np.int16)
+    return (((dst ^ zb).astype(np.int16) - rot_p - za.astype(np.int16)) & 0xFF).astype(np.uint8)
 
 
-def _inv_diffuse_forward_backward(
+def _inv_bwd_diffuse_pass(
+    dst: np.ndarray,
+    za_bytes: bytes,
+    zb_bytes: bytes,
+    c0: int,
+    shift: int,
+) -> np.ndarray:
+    """Vectorized exact inverse of :func:`_bwd_diffuse_pass`."""
+    za = np.frombuffer(za_bytes, dtype=np.uint8)
+    zb = np.frombuffer(zb_bytes, dtype=np.uint8)
+    nxt = np.empty_like(dst)
+    if dst.size > 1:
+        nxt[:-1] = dst[1:]
+    nxt[-1] = np.uint8(c0)
+    n16 = nxt.astype(np.uint16)
+    rot_n = (((n16 << shift) | (n16 >> (8 - shift))) & 0xFF).astype(np.int16)
+    return (((dst ^ zb).astype(np.int16) - rot_n - za.astype(np.int16)) & 0xFF).astype(np.uint8)
+
+
+def _generate_pass_streams(
+    schedule: KeySchedule,
+    length: int,
+    cfg: CryptoConfig,
+) -> tuple[tuple[bytes, bytes], tuple[bytes, bytes], tuple[bytes, bytes]]:
+    s1 = pwlcm_byte_pair(schedule.x0, schedule.p, length, cfg)
+    s2 = pwlcm_byte_pair(schedule.x0_2, schedule.p_2, length, cfg)
+    s3 = pwlcm_byte_pair(schedule.x0_3, schedule.p_3, length, cfg)
+    return s1, s2, s3
+
+
+def _diffuse_v31(
+    flat_bytes: bytes | bytearray,
+    streams: tuple[tuple[bytes, bytes], tuple[bytes, bytes], tuple[bytes, bytes]],
+    schedule: KeySchedule,
+    cfg: CryptoConfig,
+) -> bytes:
+    """v3.1 three-pass nonlinear bit-rotated diffusion: Fwd -> Bwd -> Bwd."""
+    (z1a, z1b), (z2a, z2b), (z3a, z3b) = streams
+    r1, r2, r3 = cfg.diffusion_rotations
+    t1 = _fwd_diffuse_pass(flat_bytes, z1a, z1b, schedule.c0_p1, r1)
+    t2 = _bwd_diffuse_pass(t1, z2a, z2b, schedule.c0_p2, r2)
+    c = _bwd_diffuse_pass(t2, z3a, z3b, schedule.c0_p3, r3)
+    return bytes(c)
+
+
+def _inv_diffuse_v31(
     cipher: np.ndarray,
-    stream: np.ndarray,
-    c0_fwd: int,
-    c0_bwd: int,
+    streams: tuple[tuple[bytes, bytes], tuple[bytes, bytes], tuple[bytes, bytes]],
+    schedule: KeySchedule,
+    cfg: CryptoConfig,
 ) -> np.ndarray:
-    """Vectorized exact inverse of :func:`_diffuse_forward_backward`."""
-    c_next = np.empty_like(cipher)
-    if cipher.size > 1:
-        c_next[:-1] = cipher[1:]
-    c_next[-1] = np.uint8(c0_bwd)
-
-    z_rev = stream[::-1]
-    xor_bwd = (cipher ^ c_next ^ stream).astype(np.int16)
-    forward = ((xor_bwd - z_rev.astype(np.int16)) & 0xFF).astype(np.uint8)
-
-    t_prev = np.empty_like(forward)
-    t_prev[0] = np.uint8(c0_fwd)
-    if forward.size > 1:
-        t_prev[1:] = forward[:-1]
-
-    xor_fwd = (forward ^ t_prev ^ stream).astype(np.int16)
-    permuted_flat = ((xor_fwd - stream.astype(np.int16)) & 0xFF).astype(np.uint8)
-    return permuted_flat
+    """Vectorized exact inverse of :func:`_diffuse_v31`."""
+    (z1a, z1b), (z2a, z2b), (z3a, z3b) = streams
+    r1, r2, r3 = cfg.diffusion_rotations
+    t2 = _inv_bwd_diffuse_pass(cipher, z3a, z3b, schedule.c0_p3, r3)
+    t1 = _inv_bwd_diffuse_pass(t2, z2a, z2b, schedule.c0_p2, r2)
+    return _inv_fwd_diffuse_pass(t1, z1a, z1b, schedule.c0_p1, r1)
 
 
 def encrypt_image(
@@ -272,7 +365,7 @@ def encrypt_image(
     nonce: bytes | None = None,
     cfg: CryptoConfig = DEFAULT_CONFIG,
 ) -> CipherPacket:
-    """Encrypt an HxW grayscale or HxWx3 RGB uint8 image into a CipherPacket."""
+    """Encrypt an HxW grayscale or HxWx3 RGB uint8 image into a v3.1 CipherPacket."""
     if not isinstance(user_key, bytes) or not user_key:
         raise ValueError("user_key must be nonempty bytes")
     nonce = secrets.token_bytes(cfg.nonce_bytes) if nonce is None else nonce
@@ -292,12 +385,11 @@ def encrypt_image(
             schedule.k_iter + channel * schedule.ch_step,
         )
 
-    flat = np.ascontiguousarray(permuted).reshape(-1)
-    stream = pwlcm_sequence(schedule.x0, schedule.p, flat.size, cfg)
-    cipher = _diffuse_forward_backward(flat, stream, schedule.c0_fwd, schedule.c0_bwd)
+    flat_bytes = np.ascontiguousarray(permuted).tobytes()
+    streams = _generate_pass_streams(schedule, len(flat_bytes), cfg)
+    payload = _diffuse_v31(flat_bytes, streams, schedule, cfg)
 
     header = _packet_header(cfg.packet_version, nonce, height, width, channels, side)
-    payload = cipher.tobytes()
     tag = hmac.new(schedule.tag_key, header + payload, hashlib.sha256).digest()[:cfg.tag_bytes]
     return CipherPacket(
         cfg.packet_version, nonce, height, width, channels, side, payload, tag,
@@ -318,10 +410,8 @@ def decrypt_packet_unauthenticated(
     if len(packet.cipher_data) != length:
         raise ValueError("ciphertext length does not match packet dimensions")
     cipher = np.frombuffer(packet.cipher_data, dtype=np.uint8)
-    stream = pwlcm_sequence(schedule.x0, schedule.p, length, cfg)
-    permuted_flat = _inv_diffuse_forward_backward(
-        cipher, stream, schedule.c0_fwd, schedule.c0_bwd,
-    )
+    streams = _generate_pass_streams(schedule, length, cfg)
+    permuted_flat = _inv_diffuse_v31(cipher, streams, schedule, cfg)
     permuted = permuted_flat.reshape(packet.side, packet.side, packet.channels)
 
     padded = np.empty_like(permuted)

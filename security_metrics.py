@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from .chaos_maps import arnold_cat_map, cat_map_matrix_power, pwlcm_sequence
+from .chaos_maps import arnold_cat_map, cat_map_matrix_power
 from .config import (
     CryptoConfig,
     DEFAULT_CONFIG,
@@ -30,7 +30,9 @@ from .config import (
 )
 from .cryptosystem import (
     CipherPacket,
-    _diffuse_forward_backward,
+    _bwd_diffuse_pass,
+    _fwd_diffuse_pass,
+    _generate_pass_streams,
     _normalize_image,
     decrypt_image,
     decrypt_packet_unauthenticated,
@@ -187,6 +189,132 @@ def entropy_analysis(
     }
 
 
+def local_shannon_entropy(
+    image: np.ndarray,
+    validation: ValidationConfig = DEFAULT_VALIDATION_CONFIG,
+) -> dict[str, Any]:
+    """Wu et al. (2013) Local Shannon Entropy over k non-overlapping T_B-pixel blocks."""
+    arr = np.asarray(image, dtype=np.uint8)
+    if arr.ndim == 2:
+        arr = arr[:, :, None]
+    height, width, channels = arr.shape
+    k = validation.local_entropy_blocks
+    tb = validation.local_entropy_block_pixels
+    block_side = int(math.isqrt(tb))
+    names = ("gray",) if channels == 1 else ("R", "G", "B")
+
+    rows_avail = height // block_side if block_side > 0 else 0
+    cols_avail = width // block_side if block_side > 0 else 0
+    use_grid = (block_side * block_side == tb) and (rows_avail * cols_avail >= k)
+    total_pixels = height * width
+
+    if not use_grid and total_pixels < k * tb:
+        return {
+            "applicable": False,
+            "reason": f"image plane ({height}x{width}={total_pixels} px) smaller than k*T_B={k * tb}",
+            "k_blocks": k,
+            "block_pixels": tb,
+            "alpha": validation.local_entropy_alpha,
+            "lower_bound": validation.local_entropy_lower,
+            "upper_bound": validation.local_entropy_upper,
+            "per_channel": {},
+            "passed": True,
+        }
+
+    rng = np.random.default_rng(validation.random_seed)
+    per_channel: dict[str, float] = {}
+    per_channel_std: dict[str, float] = {}
+    channel_passed: dict[str, bool] = {}
+
+    for ch_idx, ch_name in enumerate(names):
+        plane = arr[:, :, ch_idx]
+        block_entropies: list[float] = []
+        if use_grid:
+            total_blocks = rows_avail * cols_avail
+            chosen = rng.choice(total_blocks, size=k, replace=False)
+            for b_id in chosen:
+                br = (int(b_id) // cols_avail) * block_side
+                bc = (int(b_id) % cols_avail) * block_side
+                block = plane[br:br + block_side, bc:bc + block_side]
+                block_entropies.append(shannon_entropy(block))
+        else:
+            perm = rng.choice(total_pixels, size=k * tb, replace=False)
+            flat = plane.reshape(-1)
+            for b_i in range(k):
+                block = flat[perm[b_i * tb:(b_i + 1) * tb]]
+                block_entropies.append(shannon_entropy(block))
+
+        mean_h = float(np.mean(block_entropies))
+        per_channel[ch_name] = mean_h
+        per_channel_std[ch_name] = float(np.std(block_entropies))
+        channel_passed[ch_name] = bool(
+            validation.local_entropy_lower <= mean_h <= validation.local_entropy_upper
+        )
+
+    return {
+        "applicable": True,
+        "k_blocks": k,
+        "block_pixels": tb,
+        "alpha": validation.local_entropy_alpha,
+        "lower_bound": validation.local_entropy_lower,
+        "upper_bound": validation.local_entropy_upper,
+        "per_channel": per_channel,
+        "per_channel_block_std": per_channel_std,
+        "mean": float(np.mean(list(per_channel.values()))),
+        "channel_passed": channel_passed,
+        "passed": all(channel_passed.values()),
+    }
+
+
+def uniform_image_stress_test(
+    shape: tuple[int, ...],
+    user_key: bytes,
+    *,
+    cfg: CryptoConfig = DEFAULT_CONFIG,
+    validation: ValidationConfig = DEFAULT_VALIDATION_CONFIG,
+    npcr_trials: int = 20,
+) -> dict[str, Any]:
+    """Evaluate all-black (zeros) and all-white (255s) images against CPA/statistical degeneration."""
+    rng = np.random.default_rng(validation.random_seed)
+    val_npcr = replace(validation, npcr_trials=npcr_trials)
+    cases: dict[str, Any] = {}
+    all_passed = True
+
+    for name, fill_value in (("all_black", 0), ("all_white", 255)):
+        img = np.full(shape, fill_value, dtype=np.uint8)
+        nonce = rng.bytes(cfg.nonce_bytes)
+        pkt = encrypt_image(img, user_key, nonce=nonce, cfg=cfg)
+        dec = decrypt_image(pkt, user_key, cfg=cfg)
+        cipher_hwc = _cipher_to_hwc(pkt)
+
+        lossless = compute_mse_psnr(img, dec)
+        glob_ent = entropy_analysis(cipher_hwc, validation)
+        loc_ent = local_shannon_entropy(cipher_hwc, validation)
+        corr = neighbor_pixel_correlation(cipher_hwc, validation)
+        diff = npcr_uaci_analysis(img, user_key, nonce, cfg, val_npcr)
+
+        case_passed = bool(
+            lossless["passed"]
+            and glob_ent["passed"]
+            and (loc_ent["passed"] if loc_ent["applicable"] else True)
+            and corr["passed"]
+            and diff["passed"]
+        )
+        all_passed = all_passed and case_passed
+        cases[name] = {
+            "fill_value": fill_value,
+            "shape": list(shape),
+            "lossless_recovery": lossless,
+            "cipher_entropy": glob_ent,
+            "local_shannon_entropy": loc_ent,
+            "cipher_correlation": corr,
+            "npcr_uaci": diff,
+            "passed": case_passed,
+        }
+
+    return {"shape": list(shape), "cases": cases, "passed": all_passed}
+
+
 def _pearson_r(x: np.ndarray, y: np.ndarray) -> float:
     xf = x.astype(np.float64)
     yf = y.astype(np.float64)
@@ -308,7 +436,7 @@ def npcr_uaci_analysis(
 ) -> dict[str, Any]:
     """Fixed-(K_user, nonce) multi-trial single-pixel LSB NPCR and UACI evaluation.
 
-    Reuses the exact nonce-bound keystream and permuted base array across trials
+    Reuses the exact nonce-bound keystreams, permuted base bytes, and Pass 1 prefix
     because (user_key, nonce) is held fixed, yielding ciphertexts bit-identical to
     calling :func:`encrypt_image` on each 1-LSB-modified plaintext image.
     """
@@ -325,9 +453,15 @@ def npcr_uaci_analysis(
         )
         matrices.append(cat_map_matrix_power(schedule.a, schedule.b, k_c, side))
 
-    perm_base = np.ascontiguousarray(permuted).reshape(-1)
-    stream = pwlcm_sequence(schedule.x0, schedule.p, perm_base.size, cfg)
-    c0 = _diffuse_forward_backward(perm_base, stream, schedule.c0_fwd, schedule.c0_bwd)
+    perm_base = np.ascontiguousarray(permuted).tobytes()
+    streams = _generate_pass_streams(schedule, len(perm_base), cfg)
+    (z1a, z1b), (z2a, z2b), (z3a, z3b) = streams
+    r1, r2, r3 = cfg.diffusion_rotations
+
+    t1_base = _fwd_diffuse_pass(perm_base, z1a, z1b, schedule.c0_p1, r1)
+    t2_base = _bwd_diffuse_pass(t1_base, z2a, z2b, schedule.c0_p2, r2)
+    c0_bytes = _bwd_diffuse_pass(t2_base, z3a, z3b, schedule.c0_p3, r3)
+    c0 = np.frombuffer(c0_bytes, dtype=np.uint8)
 
     rng = np.random.default_rng(validation.random_seed)
     total_orig_elements = orig_h * orig_w * channels
@@ -352,9 +486,14 @@ def npcr_uaci_analysis(
         c_new = (m10 * r + m11 * c) % side
         flat_idx = (r_new * side + c_new) * channels + ch
 
-        p_mod = perm_base.copy()
-        p_mod[flat_idx] ^= np.uint8(1)
-        c1 = _diffuse_forward_backward(p_mod, stream, schedule.c0_fwd, schedule.c0_bwd)
+        p_mod = bytearray(perm_base)
+        p_mod[flat_idx] ^= 1
+        tm1 = _fwd_diffuse_pass(
+            p_mod, z1a, z1b, schedule.c0_p1, r1, start=flat_idx, base_out=t1_base,
+        )
+        tm2 = _bwd_diffuse_pass(tm1, z2a, z2b, schedule.c0_p2, r2)
+        c1_bytes = _bwd_diffuse_pass(tm2, z3a, z3b, schedule.c0_p3, r3)
+        c1 = np.frombuffer(c1_bytes, dtype=np.uint8)
 
         npcr_vals[t_idx] = float(np.mean(c0 != c1) * 100.0)
         uaci_vals[t_idx] = float(np.mean(np.abs(c0_i16 - c1.astype(np.int16))) / 255.0 * 100.0)
@@ -365,16 +504,29 @@ def npcr_uaci_analysis(
     npcr_passed = bool(mean_npcr >= wu_spatial["npcr_critical_pct"])
     uaci_passed = bool(wu_spatial["uaci_lower_pct"] <= mean_uaci <= wu_spatial["uaci_upper_pct"])
 
+    trial_npcr_ok = npcr_vals >= wu_spatial["npcr_critical_pct"]
+    trial_uaci_ok = (uaci_vals >= wu_spatial["uaci_lower_pct"]) & (
+        uaci_vals <= wu_spatial["uaci_upper_pct"]
+    )
+    trial_both_ok = trial_npcr_ok & trial_uaci_ok
+    uaci_center = wu_spatial["uaci_mean_pct"]
+    worst_uaci_idx = int(np.argmax(np.abs(uaci_vals - uaci_center)))
+
     return {
         "trials": int(trials),
         "mean_npcr_pct": mean_npcr,
         "std_npcr_pct": float(np.std(npcr_vals)),
         "min_npcr_pct": float(np.min(npcr_vals)),
         "max_npcr_pct": float(np.max(npcr_vals)),
+        "worst_npcr_pct": float(np.min(npcr_vals)),
         "mean_uaci_pct": mean_uaci,
         "std_uaci_pct": float(np.std(uaci_vals)),
         "min_uaci_pct": float(np.min(uaci_vals)),
         "max_uaci_pct": float(np.max(uaci_vals)),
+        "worst_uaci_pct": float(uaci_vals[worst_uaci_idx]),
+        "single_trial_npcr_pass_rate": float(np.mean(trial_npcr_ok)),
+        "single_trial_uaci_pass_rate": float(np.mean(trial_uaci_ok)),
+        "single_trial_both_pass_rate": float(np.mean(trial_both_ok)),
         "wu_thresholds": wu_spatial,
         "npcr_passed": npcr_passed,
         "uaci_passed": uaci_passed,
@@ -408,8 +560,9 @@ def estimate_parameter_space_bits(
 ) -> dict[str, float]:
     """Estimate operational parameter space size in bits at resolution ``delta``."""
     delta = validation.key_sensitivity_delta
-    x0_bits = math.log2((cfg.x0_max - cfg.x0_min) / delta)
-    p_bits = math.log2((cfg.p_max - cfg.p_min) / delta)
+    passes = float(cfg.diffusion_passes)
+    x0_bits = passes * math.log2((cfg.x0_max - cfg.x0_min) / delta)
+    p_bits = passes * math.log2((cfg.p_max - cfg.p_min) / delta)
 
     ab_states = max(1, side - 1) ** 2
     k_states = cfg.cat_iter_max - cfg.cat_iter_min + 1
@@ -660,6 +813,7 @@ def evaluate_image_security(
     lossless = compute_mse_psnr(orig, decrypted)
     plain_entropy = entropy_analysis(orig, validation)
     cipher_entropy = entropy_analysis(cipher_hwc, validation)
+    local_ent = local_shannon_entropy(cipher_hwc, validation)
     plain_corr = neighbor_pixel_correlation(orig, validation)
     cipher_corr = neighbor_pixel_correlation(cipher_hwc, validation)
     npcr_uaci = npcr_uaci_analysis(orig, user_key, nonce, cfg, validation)
@@ -673,6 +827,7 @@ def evaluate_image_security(
     all_passed = bool(
         lossless["passed"]
         and cipher_entropy["passed"]
+        and (local_ent["passed"] if local_ent["applicable"] else True)
         and cipher_corr["passed"]
         and npcr_uaci["passed"]
         and key_sens["passed"]
@@ -690,6 +845,7 @@ def evaluate_image_security(
             "plain_joint": plain_entropy["joint"],
             "plain_per_channel": plain_entropy["per_channel"],
             "cipher": cipher_entropy,
+            "local_shannon": local_ent,
         },
         "correlation": {
             "plain_max_abs": plain_corr["max_abs_correlation"],
@@ -789,6 +945,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Override ValidationConfig.corr_sample_pairs (omit for all pairs).",
     )
     parser.add_argument("--seed", type=int, default=None, help="Override ValidationConfig.random_seed.")
+    parser.add_argument(
+        "--include-uniform",
+        action="store_true",
+        help="Also run all-black and all-white uniform image stress tests.",
+    )
     parser.add_argument("--json-out", type=str, default=None, help="Optional path to write JSON report.")
     args = parser.parse_args(argv)
 
@@ -828,7 +989,18 @@ def main(argv: list[str] | None = None) -> None:
             )
         )
 
-    payload = _sanitize_json({"reports": reports})
+    output_data: dict[str, Any] = {"reports": reports}
+    if args.include_uniform:
+        output_data["uniform_stress"] = {
+            "gray": uniform_image_stress_test(
+                (args.size, args.size), user_key, cfg=DEFAULT_CONFIG, validation=validation,
+            ),
+            "rgb": uniform_image_stress_test(
+                (args.size, args.size, 3), user_key, cfg=DEFAULT_CONFIG, validation=validation,
+            ),
+        }
+
+    payload = _sanitize_json(output_data)
     text = json.dumps(payload, indent=2, ensure_ascii=False)
     if args.json_out is not None:
         with open(args.json_out, "w", encoding="utf-8") as fh:
